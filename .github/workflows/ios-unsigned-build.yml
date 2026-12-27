@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-latest, macos-26, macos-15]
+        runner: [macos-latest, macos-15]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -19,6 +19,7 @@ jobs:
       - name: Show toolchain
         run: |
           set -euo pipefail
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
           xcode-select -p
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
