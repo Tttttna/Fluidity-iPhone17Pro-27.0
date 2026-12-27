@@ -10,6 +10,9 @@
 
 #include <Foundation/Foundation.h>
 
+// Download a specific restore-IPSW kernelcache without the appledb lookup.
+bool download_kernelcache_for(NSString *boardconfig, NSString *zipURL, bool isOTA, NSString *outPath);
+
 // Grab the kernelcache for the current device and save it to outPath
 bool grab_kernelcache(NSString *outPath);
 bool grab_kernelcache_for(NSString *osStr, NSString *build, NSString *modelIdentifier, NSString *boardConfig, NSString *outPath);
