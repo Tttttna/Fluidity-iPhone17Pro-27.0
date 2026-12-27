@@ -253,6 +253,16 @@ static BOOL UsesComposedExactWrite(const KRWTargetProfile *profile) {
         (profile->capabilities & KRWCapabilityTransientZeroWrite) != 0;
 }
 
+// On 24A437/24A446 (iPhone18,1) the ANE kext matches the 24A446 iPhone19,2
+// build: legacy zero/write_max templates complete loadModelData successfully
+// instead of taking the 24B156 post-store rejection.  Accept that completion
+// shape for these exact profiles only, and pin the expected program geometry.
+static BOOL AcceptsCompletedLegacyCarrierLoad(const KRWTargetProfile *profile) {
+    if (!profile || !profile->identifier) return NO;
+    return strcmp(profile->identifier, "iphone18,1-24A437") == 0 ||
+        strcmp(profile->identifier, "iphone18,1-24A446") == 0;
+}
+
 static NSString *ComposedExactWriteRoute(const KRWTargetProfile *profile) {
     return profile && profile->zeroMapCount == 2 ?
         @"h18_zero_max" : @"h12_zero_max";
@@ -2550,12 +2560,23 @@ static NSArray<NSString *> *KRWPinnedRestoreURLs(NSString *machine,
         _profile->zeroMapCount == 1 && !result.exceptionRaised &&
         result.loaded && result.programHandle != 0 &&
         result.numInputs == 8 && result.numOutputs == 1 && !result.loadError;
-    if (!h12Completed &&
+    // 24A437/24A446 ANE loads the legacy one-map zero carrier successfully.
+    // Keep the loaded handle alive just like the H12 completion path; the
+    // transport queues its unload after the store has been issued.
+    BOOL legacyCompleted = AcceptsCompletedLegacyCarrierLoad(_profile) &&
+        _profile->zeroMapCount == 1 && !result.exceptionRaised &&
+        result.loaded && result.programHandle != 0 && !result.loadError;
+    if (!h12Completed && !legacyCompleted &&
         ![self expectedFailResult:result op:@"zero64" error:error]) return NO;
     if (loadResult) *loadResult = result;
     [self emit:[NSString stringWithFormat:
         @"zero64 issued target=%@ transport=%@ elapsed_ms=%llu",
-        Hex64(address), h12Completed ? @"loaded" : @"post-store-reject",
+        Hex64(address),
+        h12Completed ? @"loaded" :
+            (legacyCompleted ? [NSString stringWithFormat:
+                @"loaded inputs=%u outputs=%u handle=%llu",
+                result.numInputs, result.numOutputs, result.programHandle] :
+                @"post-store-reject"),
         ElapsedMilliseconds(operationStart)]];
     return YES;
 }
@@ -2643,14 +2664,22 @@ static NSArray<NSString *> *KRWPinnedRestoreURLs(NSString *machine,
     BOOL h18Completed = _profile->zeroMapCount == 2 &&
         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
         result.numInputs == 7 && result.numOutputs == 1;
-    if (!h18Completed &&
+    // 24A437/24A446: the legacy one-map max carrier also completes its load.
+    BOOL legacyCompleted = AcceptsCompletedLegacyCarrierLoad(_profile) &&
+        _profile->zeroMapCount == 1 && !result.exceptionRaised &&
+        result.loaded && result.programHandle != 0 && !result.loadError;
+    if (!h18Completed && !legacyCompleted &&
         ![self expectedFailResult:result op:@"write64_max" error:error]) return NO;
     if (loadResult) *loadResult = result;
     if (!_suppressLogging) {
         [self emit:[NSString stringWithFormat:
             @"write64_max issued target=%@ value=%@ transport=%@ elapsed_ms=%llu",
             Hex64(address), Hex64(value),
-            h18Completed ? @"loaded" : @"post-store-reject",
+            h18Completed ? @"loaded" :
+                (legacyCompleted ? [NSString stringWithFormat:
+                    @"loaded inputs=%u outputs=%u handle=%llu",
+                    result.numInputs, result.numOutputs, result.programHandle] :
+                    @"post-store-reject"),
             ElapsedMilliseconds(operationStart)]];
     }
     return YES;
@@ -3179,6 +3208,11 @@ static NSArray<NSString *> *KRWPinnedRestoreURLs(NSString *machine,
     if (_profile->zeroMapCount == 2) {
         usleep(1200 * 1000);
         [self emit:@"EXACT_WRITE CONTROL_SETTLE h18_pre_carrier_ms=1200"];
+    } else if (AcceptsCompletedLegacyCarrierLoad(_profile)) {
+        // 24A437/24A446 accept the legacy bootstrap carriers as completed
+        // loads; give their stores the same visibility window as H18.
+        usleep(1200 * 1000);
+        [self emit:@"EXACT_WRITE CONTROL_SETTLE legacy_pre_carrier_ms=1200"];
     }
 
     if (_exactWriteTemplate.length != 81920 ||
@@ -3253,7 +3287,10 @@ static NSArray<NSString *> *KRWPinnedRestoreURLs(NSString *machine,
         _profile->zeroMapCount == 2 && result &&
         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
         result.numInputs == 16 && result.numOutputs == 2 && !result.loadError;
-    if (!result || (!h18Completed &&
+    BOOL legacyCompleted = AcceptsCompletedLegacyCarrierLoad(_profile) &&
+        result && !result.exceptionRaised && result.loaded &&
+        result.programHandle != 0 && !result.loadError;
+    if (!result || (!h18Completed && !legacyCompleted &&
         ![self expectedFailResult:result op:@"write64_exact" error:error])) {
         _exactScratchReady = NO;
         if (!result && error && !*error) {
@@ -3261,12 +3298,19 @@ static NSArray<NSString *> *KRWPinnedRestoreURLs(NSString *machine,
         }
         return NO;
     }
+    if (legacyCompleted) {
+        // The legacy exact carrier completed asynchronously; let its final
+        // stores land before the next carrier consumes the forged graph.
+        usleep(1200 * 1000);
+        [self emit:@"EXACT_WRITE CARRIER_SETTLE legacy_post_load_ms=1200"];
+    }
     uint64_t carrierMs = ElapsedMilliseconds(carrierStart);
     [self emit:[NSString stringWithFormat:
         @"write64_exact PASS target=%@ value=%@ transport=%@ transient_target_zero=0 controls_ms=%llu carrier_ms=%llu total_ms=%llu",
         Hex64(address), Hex64(value),
-        h18Completed ? @"loaded" : @"post-store-reject", controlsMs, carrierMs,
-        ElapsedMilliseconds(exactStart)]];
+        h18Completed ? @"loaded" :
+            (legacyCompleted ? @"loaded-settled" : @"post-store-reject"),
+        controlsMs, carrierMs, ElapsedMilliseconds(exactStart)]];
     // Every direct exact invocation borrows the read graph's aux/envelope
     // links for its descriptor vector. Force the next read to republish the
     // complete graph instead of retargeting a context whose links were lost.
