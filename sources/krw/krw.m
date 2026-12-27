@@ -1056,12 +1056,45 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         [NSString stringWithFormat:@"kernelcache.%@",
             KRWTargetProfileName(_profile)],
         @"kernelcache",
+        @"kernelcache.release.v53",
     ];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *documents = [[fm URLsForDirectory:NSDocumentDirectory
+        inDomains:NSUserDomainMask] firstObject];
+    for (NSString *name in names) {
+        // Manual override for offline installs: a file placed in the app's
+        // Documents folder (visible in the Files app) wins over the bundle.
+        NSString *local = [[documents URLByAppendingPathComponent:name] path];
+        if (local.length && [fm fileExistsAtPath:local]) return local;
+    }
     for (NSString *name in names) {
         NSString *path = [NSBundle.mainBundle pathForResource:name ofType:nil];
         if (path.length) return path;
     }
     return nil;
+}
+
+// Apple serves every restore IPSW from a permanent public CDN URL, but
+// libgrabkernel2 normally resolves that URL through api.appledb.dev. When
+// that lookup (or its large fallback index) cannot be fetched on the
+// device's network the KASLR stage dies with "download failed" even though
+// the image is reachable. Pin the iPhone 17 Pro (iPhone18,1) restore URLs
+// for the two iOS 27.0.x builds and try them before appledb discovery.
+static NSArray<NSString *> *KRWPinnedRestoreURLs(NSString *machine,
+                                                 NSString *build) {
+    NSString *https = nil;
+    if ([machine isEqualToString:@"iPhone18,1"]) {
+        if ([build isEqualToString:@"24A437"]) {
+            https = @"https://updates.cdn-apple.com/2026FallFCS/e4bd9396-e611-4d22-b29a-0ed802448015/iPhone18,1_27.0_24A437_Restore.ipsw";
+        } else if ([build isEqualToString:@"24A446"]) {
+            https = @"https://updates.cdn-apple.com/2026FallFCS/8451c50e-8b6f-4f5c-94c2-81469528464e/iPhone18,1_27.0.1_24A446_Restore.ipsw";
+        }
+    }
+    if (!https) return @[];
+    NSString *http = [https stringByReplacingOccurrencesOfString:
+        @"https://updates.cdn-apple.com" withString:
+        @"http://updates-http.cdn-apple.com"];
+    return @[https, http];
 }
 
 - (BOOL)downloadKernelcacheToURL:(NSURL *)url
@@ -1078,7 +1111,44 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         @"KASLR KERNELCACHE downloading exact %@/%@ image (board=%@)",
         machine, build, board]];
     [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
-    BOOL downloaded = grab_kernelcache_for(os, build, machine, board, url.path);
+    // Capture libgrabkernel2/Partial diagnostics (printf on stdout) into
+    // Documents/kernelcache-download.log so a failed attempt can be checked
+    // from the Files app without a debugger.
+    NSURL *documents = [[[NSFileManager defaultManager]
+        URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask]
+        firstObject];
+    NSString *grabLogPath = [[documents URLByAppendingPathComponent:
+        @"kernelcache-download.log"] path];
+    fflush(stdout);
+    int savedStdout = dup(STDOUT_FILENO);
+    BOOL redirected = grabLogPath.length &&
+        freopen(grabLogPath.fileSystemRepresentation, "w", stdout) != NULL;
+    if (redirected) setvbuf(stdout, NULL, _IONBF, 0);
+    BOOL downloaded = NO;
+    NSArray<NSString *> *pinned = KRWPinnedRestoreURLs(machine, build);
+    for (NSUInteger index = 0; index < pinned.count && !downloaded;
+         ++index) {
+        [self emit:[NSString stringWithFormat:
+            @"KASLR KERNELCACHE pinned-url[%lu] %@",
+            (unsigned long)index, pinned[index]]];
+        downloaded = download_kernelcache_for(board, pinned[index], NO,
+                                              url.path);
+        [self emit:[NSString stringWithFormat:
+            @"KASLR KERNELCACHE pinned-url[%lu] %@",
+            (unsigned long)index, downloaded ? @"OK" : @"failed"]];
+    }
+    if (!downloaded) {
+        if (pinned.count) {
+            [self emit:@"KASLR KERNELCACHE falling back to appledb discovery"];
+        }
+        downloaded = grab_kernelcache_for(os, build, machine, board,
+                                          url.path);
+    }
+    fflush(stdout);
+    if (savedStdout >= 0) {
+        if (redirected) dup2(savedStdout, STDOUT_FILENO);
+        close(savedStdout);
+    }
     NSNumber *size = nil;
     [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
     if (!downloaded || size.unsignedLongLongValue < (1ULL << 20)) {
