@@ -628,6 +628,18 @@ BOOL krw_process_layout(KRWProcessLayout *layout) {
     if (sysctlbyname("hw.machine", machine, &size, NULL, 0) != 0) return NO;
     size = sizeof(build) - 1;
     if (sysctlbyname("kern.osversion", build, &size, NULL, 0) != 0) return NO;
+    if (strcmp(build, "24A437") == 0 || strcmp(build, "24A446") == 0) {
+        if (strcmp(machine, "iPhone18,1") != 0) return NO;
+        memset(layout, 0, sizeof(*layout));
+        // iPhone17 Pro (iPhone18,1) / 24A437 and 24A446 share one kernel.
+        layout->allproc = 0xfffffe000b79c840ULL;
+        layout->procPidOffset = 0x60;
+        layout->procROOffset = 0x18;
+        layout->procROCredOffset = 0x30;
+        layout->credLabelOffset = 0x78;
+        layout->labelSandboxOffset = 0x10;
+        return YES;
+    }
     if (strcmp(build, "24B156") != 0) return NO;
     const BOOL isH18Pro = strcmp(machine, "iPhone18,1") == 0 ||
                           strcmp(machine, "iPhone18,2") == 0;
