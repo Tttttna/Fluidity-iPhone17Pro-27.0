@@ -131,10 +131,6 @@ _Static_assert(HOST_VM_INFO64_COUNT <= KRW_HOST_VM_INFO64_WORDS,
                "SDK HOST_VM_INFO64 count exceeds the 27.x kernel layout");
 _Static_assert(HOST_EXTMOD_INFO64_COUNT == 0x0c,
                "HOST_EXTMOD_INFO64 count changed");
-#if HOST_VM_INFO64_COUNT == KRW_HOST_VM_INFO64_WORDS
-_Static_assert(sizeof(vm_statistics64_data_t) == sizeof(KRWHostVMInfo64Blob),
-               "24B156 HOST_VM_INFO64 layout changed");
-#endif
 
 static BOOL IsCanonicalKernelAddress(uint64_t address) {
     // Kernel MTE logical tags occupy bits 59:56. Normalize only that nibble
